@@ -33,7 +33,7 @@ function Get-RemoteFile {
     }
 }
 
-# 构建 v1.4.0 时使用的文件 SHA256（2026-12）
+# v1.4.0 / v1.5.0 构建时使用的文件 SHA256（2026-12）
 $expected = @{
     'ffmpeg.exe'           = '3256173F3F8BFFD7DF12227C68ADF68025EDB1832273A9530688A7BB1ED8EDEC'
     'ffprobe.exe'          = 'F0D36ECBBDD3BCFAC3EFA078C96C7271C2E68B3810595552AC3B7F17E9A65C52'

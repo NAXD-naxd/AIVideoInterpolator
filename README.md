@@ -21,6 +21,10 @@
 - **仅拉长时间轴/封装（跳过 RIFE 插帧）**：不拆帧、不调 RIFE，一次 FFmpeg 完成，不产生临时帧
 - **插帧 + 慢放叠加**：在 RIFE 合成阶段同样叠加 `setpts` / `fps` / `atempo`
 - **中间帧格式**：PNG（无损，原方案）/ JPEG（省 60~75% 临时空间，轻微有损）
+- **性能模式**：RIFE 可按 `0.75×` / `0.5×` 分辨率插帧，合成时放大回源分辨率；弱显卡提速明显，细节会变软
+- **编码器可选**：x264 质量/快速/极速，或自动检测 NVENC / QSV / AMF 硬件编码（不可用时回退 x264 快速）
+- **临时目录可选**：默认视频所在目录，可指定另一块盘；分别检查临时盘与输出盘空间
+- **阶段耗时日志**：拆帧 / 插帧 / 合成 / 总计耗时；RIFE 结束后立即释放拆帧临时目录
 - 线程安全 UI（队列）、真实进度（三阶段 + 单次模式）、停止按钮、临时目录清理、输出不覆盖（自动 `(1)`）
 - 输出色彩标签统一 bt709 / limited range（修正 PNG/JPEG 中间帧导致 pc/bt470bg 偏色）
 - `.part` 临时输出：成功才改名，停止/失败不留半截文件
@@ -37,7 +41,8 @@
      - 音频用 `atempo` 同步变慢并重编码 AAC 320k；`slow=1` 时音频 `copy`
    - 不勾选时在原 RIFE 合成阶段叠加 `setpts` + `fps` + `atempo`
 4. **中间帧格式**：PNG（无损）/ JPEG（省空间，轻微有损）
-5. 点「开始 AI 插帧」；中途可点「停止」立即终止并清理临时目录
+5. 可选：点 **「⚙ 性能」** 设置性能模式、视频编码器和临时目录（见下方「速度优化」）
+6. 点「开始 AI 插帧」；中途可点「停止」立即终止并清理临时目录
 
 输出在视频同目录，文件名带标识：
 
@@ -49,17 +54,40 @@
 > 慢放 + 目标帧率是给「0.5x 慢放 + 60fps 容器」这类玩法准备的（比如原 48fps、慢放 2 倍、目标 60fps）。
 > 拉长后输出帧数 = 输入帧数 × 倍率（RIFE 合成阶段会再按 `setpts`/`fps` 补帧）。
 
+## 速度优化
+
+![性能设置](docs/settings.png)
+
+（「⚙ 性能」弹窗：性能模式、视频编码器、临时目录。）
+
+- **性能模式**（RIFE 输入分辨率）：
+  - `原画质（1.0×）`：保持原分辨率，默认
+  - `均衡（0.75× 分辨率）` / `提速（0.5× 分辨率）`：RIFE 只处理缩小后的帧，合成时用 bicubic 放大回源分辨率
+  - 输出分辨率不变；降低的是插帧推理分辨率。GPU 推理占比越高（如弱核显、高分辨率素材）效果越明显；
+    代价是画面细节变软，字幕/纹理等高频内容可能更明显
+  - 只影响 RIFE 插帧；「仅拉长/封装」不降分辨率
+- **视频编码器**：
+  - `x264 质量`（CRF 20 + preset medium，默认）、`x264 快速`（preset fast）、`x264 极速`（preset veryfast）
+  - `硬件编码（自动检测）`：依次实际试编 NVENC / QSV / AMF，全部不可用时回退 x264 快速并写日志
+  - 硬件编码的画质、体积和 x264 略有差异，适合想进一步加快最终合成的场景
+- **临时目录**：默认在视频目录；可改到空间大、速度快的本地 SSD/NVMe 盘，程序会分别检查临时盘与输出盘的空间
+- **耗时日志**：每次任务结束会显示 `拆帧 / 插帧 / 合成 / 总计` 耗时，方便判断瓶颈在 RIFE、磁盘还是编码
+- **释放空间**：RIFE 读完拆帧后立即删除输入临时帧，合成阶段只需保留 RIFE 输出帧
+
+> 如果瓶颈是 RIFE 处理（目标 GPU 利用率高、插帧阶段远慢于拆帧/合成），优先试性能模式；
+> 如果瓶颈是最终编码，再试硬件编码。两者可以叠加。性能模式会牺牲一部分画面细节，请自己权衡。
+
 ## 流程
 
 ```
 FFmpeg 拆帧 (PNG/JPEG) → RIFE 插帧 (-n 目标帧数) → FFmpeg 合成
-   H.264 (libx264, CRF 20, yuv420p) + 原音轨 copy / 慢放时 atempo+AAC + 字幕 copy/mov_text
+   H.264 (libx264 质量/快速/极速，或硬件编码) + 原音轨 copy / 慢放时 atempo+AAC + 字幕 copy/mov_text
 ```
 
 - 目标帧率保留精确分数：原 `24000/1001` × 2 → `48000/1001`，用 `-framerate` 传
 - 色彩：滤镜链末尾 `scale=out_range=tv:out_color_matrix=bt709,setparams=…bt709…`，
   输出加 `-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709`，
-  并用 x264 参数 + `h264_metadata` bsf 强制写 H.264 VUI（PNG 中间帧自带 sRGB 标签会盖掉这些）
+  x264 用 `-x264-params`、硬件编码用 `h264_metadata` bsf 强制写 H.264 VUI（PNG 中间帧自带 sRGB 标签会盖掉这些）
 - 三个阶段的进度：拆帧/合成解析 ffmpeg `-progress` 的 `out_time_us`，RIFE 数「done」行；
   单次模式进度 = `out_time_us ÷ (原时长 × 拉长倍率)`
 
@@ -69,24 +97,27 @@ FFmpeg 拆帧 (PNG/JPEG) → RIFE 插帧 (-n 目标帧数) → FFmpeg 合成
 - **支持 Vulkan 的显卡与驱动**（AI 插帧用 rife-ncnn-vulkan；Intel/AMD/NVIDIA 均可，
   需要装好显卡驱动）。没有可用 Vulkan 设备时 RIFE 会失败或极慢。
   - 不想用 RIFE 时勾「仅拉长时间轴/封装」，纯 FFmpeg（CPU）即可。
-- 免安装 exe：内置 FFmpeg / FFprobe / RIFE（运行时解压，首次启动稍慢）
-- 从源码运行：Python 3.10+，`pip install customtkinter`
+  - 弱核显可先试「⚙ 性能」里的性能模式（0.5× 输入能明显缩短 RIFE 耗时，但细节会变软）。
+- 硬件编码是可选的：需要对应显卡/驱动以及 ffmpeg 支持；程序会自动试编检测，
+  不可用时回退 x264 快速，不影响任务运行。
+- 从源码运行：Python 3.10+，`pip install customtkinter`；源码运行同样需要 `bin/` 里的 FFmpeg / RIFE。
 
 ### 磁盘空间警告 ⚠️
 
 - **RIFE 模式**会把整段视频拆成图片帧，临时帧 + 输出可能非常占空间：
   1080p 2 分钟 30fps、2 倍、PNG 中间帧大约要 **10 GB** 上下；
   选 **JPEG 中间帧**可省 60~75%（实测 1440×1080 一帧 PNG 803 KB / JPEG 205 KB）。
-- 临时目录 `rife_in_*` / `rife_out_*` 建在**视频所在目录**，中途会占用大量空间，结束自动删除；
-  视频在空间小的盘上时，建议先挪到空间大的盘再处理。
-- 程序启动前会估算空间并弹窗提醒（不足时只是让你确认，不会硬拦）。
+- 临时目录 `rife_in_*` / `rife_out_*` 默认建在**视频所在目录**，也可以在「⚙ 性能」里改到另一块盘；
+  中途会占用大量空间，结束自动删除。视频在空间小的盘上时，建议先挪到空间大的盘，或指定空间大的临时目录。
+- 程序启动前会估算空间并弹窗提醒（不足时只是让你确认，不会硬拦）；临时目录与输出目录在不同磁盘时，会分别检查和提示。
+- 性能模式会按缩小后的分辨率估算并实际减少临时帧，但最终输出仍按源分辨率。
 - 「仅拉长时间轴/封装」不产生临时帧，只需要输出文件的空间（约为原体积 × 拉长倍率）。
 
 ## 下载 exe / 从源码运行 / 构建
 
 ### 直接下载
 到 [Releases](https://github.com/NAXD-naxd/AIVideoInterpolator/releases) 下载
-`AIVideoInterpolator-v1.4.0.exe`（自带 FFmpeg、FFprobe、RIFE 与 rife-v4.6 模型，约 110 MB）。
+`AIVideoInterpolator-v1.5.0.exe`（自带 FFmpeg、FFprobe、RIFE 与 rife-v4.6 模型，约 110 MB）。
 
 ### 从源码运行
 
@@ -114,8 +145,10 @@ python -m py_compile AIVideoInterpolator.py tests/test_core.py
 python tests/test_core.py
 ```
 
-`tests/test_core.py` 只测纯逻辑（fps/慢放倍率解析、atempo 串联、帧率分数、空间估算、输出重名、颜色参数），
-**不跑 RIFE、不调用 FFmpeg、不需要 Vulkan**。CI 也只跑这两步。
+`tests/test_core.py` 只测纯逻辑（fps/慢放倍率解析、atempo 串联、帧率分数、空间估算、输出重名、颜色参数、
+性能档位与尺寸缩放、编码器参数、合并滤镜、盘符判断、耗时格式），
+**不跑 RIFE、不调用 FFmpeg、不需要 Vulkan**。CI 也只跑这两步；RIFE/QSV 的真实端到端测试在本地带 GPU 的机器上做，
+不在 Actions 里运行。
 
 ## 常见问题（FAQ）
 
@@ -127,7 +160,23 @@ PyInstaller 单文件 + 内嵌 FFmpeg/RIFE + 没有代码签名，启发式误�
 **Q：没有独立显卡/显卡不支持 Vulkan，会怎样？**
 RIFE 走 Vulkan（rife-ncnn-vulkan 默认 `-g auto`）。没有可用 Vulkan 设备时 RIFE 会报错；
 核显（如 Intel HD）能跑但非常慢。这种情况建议勾「仅拉长时间轴/封装（跳过 RIFE）」——纯 FFmpeg，不依赖 Vulkan。
+如果必须用 RIFE，可以先试「⚙ 性能」里的性能模式 + JPEG 中间帧；但仍会受核显算力限制，最好换有 Vulkan 的独显机器。
 （或自行换用 CPU 版的 rife，本项目默认不带。）
+
+**Q：怎么让插帧更快？**
+优先看耗时日志：如果「插帧」远大于「拆帧/合成」，瓶颈在 RIFE：
+- 试「⚙ 性能」→ 性能模式（0.75× / 0.5× 输入分辨率，输出仍会放大回源分辨率，细节会变软）
+- 换一块更快的显卡，或降低目标帧率/分辨率
+如果「合成」明显偏慢或 CPU 占用高：
+- 试「⚙ 性能」→ 视频编码器：x264 快速/极速，或硬件编码（自动检测 NVENC/QSV/AMF）
+- 硬件编码失败会自动回退 x264 快速，更新显卡驱动后再试
+另外：临时目录放到空间大、速度快的本地 SSD；JPEG 中间帧能减少临时空间的读写量。
+
+**Q：为什么不改成 RIFE 只输出新增帧、再和原帧合并？**
+RIFE 在计算时间步为 0/1 的原帧时会直接复制输入，不会跑神经网络（[源码](https://github.com/nihui/rife-ncnn-vulkan/blob/20221029/src/rife.cpp#L2470)）；
+它慢主要是因为新增帧的 GPU 推理，而不是原帧拷贝。只输出新增帧能省原帧的写盘、编码和临时空间，
+但不会减少新增帧的推理量；要实现它还得自己改 RIFE 并重新编译、维护分支，所以我们没有把它放进 v1.5。
+如果以后有人需要，可以作为单独的「省磁盘」优化来做。
 
 **Q：JPEG 中间帧画质差吗？**
 JPEG 中间帧是**轻微有损**（`-qscale:v 1`，最高质量档），而且最终合成还会再编码一次 H.264（CRF 20）。
@@ -149,9 +198,10 @@ RIFE 是 AI 生成的中间帧，大幅运动、遮挡、字幕闪烁处可能�
 ```
 AIVideoInterpolator.py      主程序（单文件）
 AIVideoInterpolator.spec    PyInstaller 配置
-version_info.txt            exe 版本信息（1.4.0.0）
+version_info.txt            exe 版本信息（1.5.0.0）
 favicon.ico                 程序图标（第三方素材，见下方图标版权声明）
 docs/screenshot.png         界面截图（中性示例路径）
+docs/settings.png           性能与编码设置弹窗截图
 bin/README.md               依赖说明（二进制不入库）
 scripts/fetch_bins.ps1      下载 FFmpeg / RIFE 到 bin/
 tests/test_core.py          纯逻辑测试
@@ -195,23 +245,35 @@ timeline stretching (slow motion).
 Features: RIFE interpolation (2×/4× or custom target fps such as 60 / 59.94 / 60000/1001),
 timeline stretch 1.0–16× (video `setpts` + audio `atempo` chain), a single-pass
 "stretch/remux only (skip RIFE)" mode, JPEG/PNG intermediate frames, thread-safe UI with
-per-stage progress, Stop button, temp cleanup, no-overwrite output names, bt709/tv color tagging.
+per-stage progress, Stop button, no-overwrite output names, bt709/tv color tagging.
+v1.5 adds **performance mode** (RIFE on 0.75× or 0.5× input resolution, upscaled back to source size;
+softer details), selectable H.264 encoders (x264 quality/fast/veryfast, or auto-detected hardware
+NVENC/QSV/AMF with x264-fast fallback), an optional temp directory, per-stage timing logs and early
+release of extracted input frames after RIFE.
 
 Requirements: Windows 10/11 x64, a **Vulkan-capable GPU** for RIFE (or use the skip-RIFE single-pass mode),
-Python 3.10+ for source; the release exe bundles FFmpeg/FFprobe/RIFE.
+Python 3.10+ for source; the release exe bundles FFmpeg/FFprobe/RIFE. Hardware encoding is optional and
+needs a matching GPU/driver; it is tested at runtime and falls back to x264 fast if unavailable.
 
 Disk warning: RIFE mode extracts all frames as images; a 2-minute 1080p30 video at 2× with PNG
-intermediates can need ~10 GB of temp space (JPEG intermediates save 60–75%). Temp dirs live next to
-the source video and are deleted afterwards. The stretch-only mode needs no temp frames.
+intermediates can need ~10 GB of temp space (JPEG intermediates save 60–75%). Temp dirs default next to
+the source video, can be moved to another disk in the "⚙ Performance" dialog, and are deleted afterwards.
+Temp and output disks are checked separately. Performance mode reduces intermediate frame size (output
+stays at source resolution). The stretch-only mode needs no temp frames.
 
 Use: pick a video, choose multiplier / custom target fps, optionally set timeline stretch (2.0 = 0.5× slow),
-optionally tick "stretch/remux only (skip RIFE)", choose PNG or JPEG intermediates, press Start.
+optionally tick "stretch/remux only (skip RIFE)", choose PNG or JPEG intermediates, optionally open
+"⚙ Performance" for performance mode / encoder / temp directory, then press Start.
 Output is written next to the source as `【插帧_2x_慢放2x】name.mp4` / `【慢放2x_60fps】name.mp4` etc.
 
 FAQ: antivirus false positives are common with PyInstaller + bundled FFmpeg/RIFE (unsigned); run from
-source or build yourself. Without a Vulkan GPU RIFE fails or is very slow — use the skip-RIFE mode.
-JPEG intermediates are slightly lossy; choose PNG if you need lossless frames (the final H.264 CRF 20
-encode is lossy either way).
+source or build yourself. Without a Vulkan GPU RIFE fails or is very slow — use the skip-RIFE mode,
+or try performance mode if you must use RIFE. JPEG intermediates are slightly lossy; choose PNG if you
+need lossless frames (the final H.264 CRF 20 encode is lossy either way). For speed, read the stage timing
+logs: if RIFE interpolation dominates, try performance mode; if final encoding is slow, try a faster x264
+preset or hardware encoding. RIFE already skips neural inference for original frames (timestep 0/1) and
+only copies them, so a "write only newly interpolated frames" build would mainly save I/O and disk, not GPU
+inference; it is not included in v1.5 because it requires a custom RIFE build.
 
 Tests: `python tests/test_core.py` (pure logic; no RIFE/FFmpeg/Vulkan). Build: `pwsh scripts/fetch_bins.ps1`
 then `python -m PyInstaller AIVideoInterpolator.spec --noconfirm --clean`.

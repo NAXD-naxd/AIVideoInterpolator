@@ -92,6 +92,12 @@ expected = 20 * (1 + 2.0) * per_png + int(1_000_000 * (1 + 0.5 * 2.0))
 check("PNG 公式一致", need_png == expected, (need_png, expected))
 need_slow, _, _ = M.estimate_workspace(info, 2.0, 1_000_000, slow_factor=2.0)
 check("slow_factor 让输出估算变大", need_slow > need_png, (need_slow, need_png))
+info_hd = {"duration": 2.0, "fps": 10.0, "width": 1920, "height": 1080}
+need_hd, _, per_hd = M.estimate_workspace(info_hd, 2.0, 1_000_000)
+need_half, _, per_half = M.estimate_workspace(info_hd, 2.0, 1_000_000, scale=0.5)
+check("性能模式 0.5× 单帧估算变小", per_half < per_hd, (per_half, per_hd))
+check("性能模式 0.5× 总估算变小", need_half < need_hd, (need_half, need_hd))
+check("性能模式 1.0× 与原来一致", M.estimate_workspace(info_hd, 2.0, 1_000_000, scale=1.0)[0] == need_hd)
 
 print("== 7. unique_path ==")
 tmp = tempfile.mkdtemp(prefix="aivi_test_")
@@ -109,8 +115,60 @@ print("== 8. 色彩参数 ==")
 ct = " ".join(M.color_tail_args())
 check("color_tail_args 含 color_range tv", "-color_range tv" in ct or "-color_range" in ct and "tv" in ct)
 check("color_tail_args 含 bt709", "bt709" in ct)
+check("color_tail_args 含 x264-params（默认）", "-x264-params" in ct)
+ct_hw = " ".join(M.color_tail_args(use_x264=False))
+check("硬件编码不带 x264-params", "-x264-params" not in ct_hw)
+check("硬件编码仍带 h264_metadata bsf", "h264_metadata" in ct_hw and "bt709" in ct_hw)
 check("滤镜链含 bt709 矩阵和 setparams",
       "out_color_matrix=bt709" in M.COLOR_FIX_FILTER and "setparams" in M.COLOR_FIX_FILTER)
+
+print("== 9. 性能模式与缩放 ==")
+check("性能档位 0.5", M.PERF_MODES.get("提速（0.5× 分辨率）") == 0.5)
+check("性能档位 0.75", M.PERF_MODES.get("均衡（0.75× 分辨率）") == 0.75)
+check("1920x1080 → 960x540", M.scaled_dimensions(1920, 1080, 0.5) == (960, 540))
+check("1920x1080 → 1440x810", M.scaled_dimensions(1920, 1080, 0.75) == (1440, 810))
+w, h = M.scaled_dimensions(1919, 1079, 0.5)
+check("奇数尺寸缩放后为偶数", w % 2 == 0 and h % 2 == 0, (w, h))
+check("极小尺寸不会变成 0", min(M.scaled_dimensions(3, 3, 0.5)) >= 2)
+
+vf = M.build_merge_filter(2.0, "60/1", (1920, 1080))
+check("合并滤镜含 setpts / fps / 放大 / 色彩修正",
+      "setpts=2*PTS" in vf and "fps=60/1" in vf
+      and "scale=1920:1080" in vf and "out_color_matrix=bt709" in vf)
+check("原画质模式不追加放大 scale",
+      "scale=1920:1080" not in M.build_merge_filter(2.0, "60/1", None))
+
+print("== 10. 视频编码器参数 ==")
+for kind, codec in (("x264_quality", "libx264"), ("x264_fast", "libx264"),
+                    ("x264_veryfast", "libx264"), ("h264_qsv", "h264_qsv"),
+                    ("h264_nvenc", "h264_nvenc"), ("h264_amf", "h264_amf")):
+    args = M.video_encoder_args(kind)
+    check("%s 使用 %s" % (kind, codec), args[args.index("-c:v") + 1] == codec, args)
+check("x264 质量用 preset medium", "medium" in M.video_encoder_args("x264_quality"))
+check("x264 快速用 preset fast", "fast" in M.video_encoder_args("x264_fast"))
+check("x264 极速用 preset veryfast", "veryfast" in M.video_encoder_args("x264_veryfast"))
+qsv = " ".join(M.video_encoder_args("h264_qsv"))
+check("QSV 用 global_quality 而非 -crf", "-global_quality" in qsv and "-crf" not in qsv)
+check("QSV 像素格式 nv12", "nv12" in qsv)
+try:
+    M.video_encoder_args("unknown")
+    check("拒绝未知编码器", False)
+except ValueError:
+    check("拒绝未知编码器", True)
+
+print("== 11. 耗时 / 磁盘判断 ==")
+check("1.34 秒", M.format_elapsed(1.34) == "1.3 秒", M.format_elapsed(1.34))
+check("65 秒 -> 1 分 05 秒", M.format_elapsed(65) == "1 分 05 秒", M.format_elapsed(65))
+check("3600 秒 -> 1 小时 00 分", M.format_elapsed(3600) == "1 小时 00 分", M.format_elapsed(3600))
+check("负值按 0", M.format_elapsed(-1) == "0.0 秒", M.format_elapsed(-1))
+some_dir = tempfile.mkdtemp(prefix="aivi_vol_")
+try:
+    check("同目录同盘", M.same_volume(some_dir, some_dir))
+    if os.name == "nt":
+        check("C 盘与 D 盘不同盘", not M.same_volume("C:\\x", "D:\\x"))
+        check("盘符大小写不敏感", M.same_volume("C:\\x", "c:\\y"))
+finally:
+    shutil.rmtree(some_dir, ignore_errors=True)
 
 print()
 if failures:

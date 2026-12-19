@@ -6,7 +6,7 @@
 #      构建前先跑 scripts/fetch_bins.ps1 下载到 bin/
 #   2. customtkinter 的数据文件用 collect_data_files 收集，不写死本机路径
 #   3. 产物名用 ASCII：AIVideoInterpolator.exe（Release 里会再改名为
-#      AIVideoInterpolator-v1.4.0.exe）
+#      AIVideoInterpolator-v1.5.0.exe）
 from PyInstaller.utils.hooks import collect_data_files
 
 a = Analysis(
