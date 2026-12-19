@@ -1,0 +1,39 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core:
+    name: 纯逻辑测试（windows / py${{ matrix.python }}）
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: 安装 Python 依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install customtkinter
+
+      - name: py_compile
+        run: python -m py_compile AIVideoInterpolator.py tests/test_core.py
+
+      # 只跑纯逻辑测试；不下载 FFmpeg / RIFE，不在 Actions 里真的跑插帧
+      - name: test_core.py
+        run: python tests/test_core.py

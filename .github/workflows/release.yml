@@ -1,0 +1,80 @@
+name: release
+
+# 推一个 v* tag 就自动：下载依赖 → 逻辑测试 → 编译 exe → 改名 → SHA256 → 建/更新 Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 编译并发布
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 安装 Python 依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller customtkinter
+
+      - name: 下载 FFmpeg / RIFE 依赖（压缩包约 550 MB，带 SHA256 校验）
+        shell: pwsh
+        run: pwsh scripts/fetch_bins.ps1
+
+      - name: 先跑测试（不过就不发版）
+        run: |
+          python -m py_compile AIVideoInterpolator.py tests/test_core.py
+          python tests/test_core.py
+
+      - name: 打包
+        run: python -m PyInstaller AIVideoInterpolator.spec --noconfirm --clean
+
+      - name: 重命名 / 生成 SHA256
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $src = "dist/AIVideoInterpolator.exe"
+          if (-not (Test-Path $src)) { throw "构建产物不存在: $src" }
+          $out = "dist/AIVideoInterpolator-$tag.exe"
+          Move-Item -LiteralPath $src -Destination $out -Force
+          $size = [math]::Round((Get-Item $out).Length / 1MB, 2)
+          $hash = (Get-FileHash $out -Algorithm SHA256).Hash
+          Write-Host "产物: $out  ${size} MB"
+          Write-Host "SHA256: $hash"
+          "$hash  AIVideoInterpolator-$tag.exe" | Out-File -FilePath "$out.sha256" -Encoding ascii
+          "ASSET=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ASSET_SHA=$out.sha256" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SIZE_MB=$size" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 建 Release（如果没有）
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "AI插帧工具 $tag" --generate-notes
+          }
+
+      - name: 上传产物
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release upload $tag $env:ASSET --clobber
+          gh release upload $tag $env:ASSET_SHA --clobber
+          Write-Host "已上传到 $tag ：$(Split-Path $env:ASSET -Leaf) (${env:SIZE_MB} MB)"

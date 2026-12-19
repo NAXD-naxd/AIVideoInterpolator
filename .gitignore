@@ -1,0 +1,47 @@
+# 构建产物
+build/
+dist/
+*.pkg
+*.exe
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# 第三方二进制与模型：体积大、各有许可证，不入库
+# 用 scripts/fetch_bins.ps1 下载，详见 bin/README.md
+bin/*
+!bin/README.md
+
+# 视频素材（自己准备测试视频）
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.flv
+*.wmv
+*.ts
+*.webm
+
+# 拆帧生成的图片（8 位序号）和临时目录
+[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].png
+[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].jpg
+[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].jpeg
+[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].webp
+rife_in_*/
+rife_out_*/
+
+# 半截输出
+*.part
+*.part.*
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

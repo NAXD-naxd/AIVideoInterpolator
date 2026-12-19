@@ -1,0 +1,59 @@
+MIT License
+
+Copyright (c) 2026 NAXD-naxd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+## 第三方组件 / Third-party components
+
+上面这份 MIT 授权**只覆盖本仓库的代码和文档**，不包括 `favicon.ico`（见下方图标声明）。运行时依赖的第三方程序**不随仓库分发**，
+可用 `scripts/fetch_bins.ps1` 从官方来源下载；它们各自遵循自己的许可证：
+
+| 组件 | 用途 | 许可证 | 来源 |
+|---|---|---|---|
+| FFmpeg (`ffmpeg.exe` / `ffprobe.exe`) | 拆帧 / 合成 / 编码 / 滤镜 | **GPL v3**（gyan.dev essentials build） | https://ffmpeg.org/legal.html · https://www.gyan.dev/ffmpeg/builds/ |
+| rife-ncnn-vulkan (`rife-ncnn-vulkan.exe`) | AI 插帧 | **MIT**（© 2020 nihui） | https://github.com/nihui/rife-ncnn-vulkan |
+| RIFE 模型（`rife-v4.6/` 等） | 补帧模型权重 | 随 rife-ncnn-vulkan 发行包（见其 LICENSE） | 同上 |
+| ncnn | 推理库（内嵌于 rife-ncnn-vulkan） | BSD-3-Clause | https://github.com/Tencent/ncnn |
+| vcomp140.dll | MSVC 运行库 | Microsoft Visual C++ 可再分发运行库 | RIFE Windows 包 |
+| CustomTkinter | GUI 库（pip 安装） | MIT | https://github.com/TomSchimansky/CustomTkinter |
+| Vulkan | 图形 API | 由系统显卡驱动提供 | Khronos |
+
+**再分发打包好的 exe 时**，请遵守上述许可证（尤其是 FFmpeg 的 GPL：需要提供许可证文本及对应源码的获取方式）。
+
+## 图标声明 / Icon notice
+
+`favicon.ico` 使用的是《蔚蓝档案》（Blue Archive）角色 **砂狼白子（砂狼シロコ / Sunaookami Shiroko）** 的同人图片，
+版权归 **NEXON Games / Yostar** 及原画作者所有。该图片**不在本项目的 MIT 授权范围内**，仅作为本工具的程序图标非商业使用。
+如需再分发或商用，请自行替换为你有权使用的图标。
+
+> The application icon `favicon.ico` is fan art of Shiroko Sunaookami from *Blue Archive*.
+> Copyright belongs to NEXON Games / Yostar and the original artist. It is **not** covered by this project's
+> MIT license and is used only as a non-commercial app icon. Replace it before redistributing commercially.
+
+## 使用限制 / Acceptable use
+
+- **本工具仅用于个人学习和你有权处理的视频素材**（自拍、自制、已获授权的内容）。
+- **请勿用于侵权分发、盗版传播或任何违反当地法律法规的行为。**
+- 使用本工具产生的一切后果由使用者自行承担，作者不承担任何连带责任。
+
+> For personal learning and videos you are entitled to process only. Do not use it for infringing
+> distribution or anything illegal. You are solely responsible for your use.
