@@ -1,6 +1,13 @@
-"""AI插帧工具 v1.5
+"""AI插帧工具 v1.7
 
 流程：FFmpeg 拆帧 → RIFE 插帧 → FFmpeg 合成（H.264 重编码 + 原音频/字幕）
+
+v1.7 新增：
+  · 省空间流水线：RIFE 每写出一个输出帧就按序号送入 FFmpeg image2pipe，编码进 .part 后删除该帧
+  · 可选开启；输入帧仍需先全部拆完；暂停/继续/停止同时作用于 RIFE 与编码器
+
+v1.6 新增：
+  · 暂停 / 继续按钮：挂起当前 FFmpeg / RIFE 子进程，不占用 CPU/GPU；可随时恢复或停止
 
 v1.5 性能优化：
   · 性能模式：RIFE 可按 0.75× / 0.5× 分辨率插帧，合成时放大回原分辨率（画质会变软）
@@ -16,6 +23,7 @@ import re
 import json
 import time
 import queue
+import ctypes
 import shutil
 import tempfile
 import subprocess
@@ -28,7 +36,31 @@ ctk.set_appearance_mode("System")
 ctk.set_default_color_theme("blue")
 
 APP_TITLE = "AI插帧工具"
-APP_VERSION = "1.5"
+APP_VERSION = "1.7"
+
+# 暂停/继续：Windows 下直接挂起/恢复当前 FFmpeg / RIFE 进程的线程。
+# 只挂起子进程，不阻塞界面线程；不结束时由停止流程照常 TerminateProcess。
+def _windows_process_control(proc, resume):
+    if os.name != "nt":
+        raise RuntimeError("暂停/继续功能仅支持 Windows")
+    ntdll = ctypes.WinDLL("ntdll")
+    func = ntdll.NtResumeProcess if resume else ntdll.NtSuspendProcess
+    func.argtypes = [ctypes.c_void_p]
+    func.restype = ctypes.c_long
+    status = func(ctypes.c_void_p(int(proc._handle)))
+    if status != 0:
+        raise OSError("NTSTATUS 0x%08X" % (status & 0xFFFFFFFF))
+
+
+def suspend_process(proc):
+    """挂起整个子进程（FFmpeg / RIFE）"""
+    _windows_process_control(proc, resume=False)
+
+
+def resume_process(proc):
+    """恢复被 suspend_process() 挂起的子进程"""
+    _windows_process_control(proc, resume=True)
+
 
 # 性能模式（只影响 RIFE 插帧的分辨率；最终合成仍放大回源分辨率）
 PERF_MODES = {
@@ -262,6 +294,261 @@ def estimate_workspace(info, ratio, video_size, jpeg=False, slow_factor=1.0, sca
     return temp_need + out_need, frames, per_frame
 
 
+def parse_rife_done_index(line):
+    """从 RIFE -v 的 `... -> 00000001.png done` 行解析帧号；解析不了返回 None"""
+    if not line:
+        return None
+    m = re.search(r"(\d{8})\.(?:png|jpe?g|webp)\s+done\s*$", line.rstrip(), re.I)
+    if not m:
+        return None
+    try:
+        index = int(m.group(1))
+    except (TypeError, ValueError):
+        return None
+    return index if index > 0 else None
+
+
+class FrameOrderBuffer:
+    """把 RIFE 乱序完成的输出帧按 1..total 的顺序放出。
+
+    只记录已完成的帧号；RIFE 的 save 线程可能乱序完成，必须等齐前序帧
+    才能把图片依次送入 FFmpeg 的 image2pipe。
+    """
+
+    def __init__(self, total):
+        self.total = max(0, int(total))
+        self.next_index = 1
+        self.received = set()
+
+    def add(self, index):
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            return []
+        if index < 1 or index > self.total or index in self.received:
+            return []
+        self.received.add(index)
+        ready = []
+        while self.next_index in self.received:
+            ready.append(self.next_index)
+            self.next_index += 1
+        return ready
+
+    @property
+    def complete(self):
+        return self.next_index > self.total
+
+
+def estimate_stream_temp_bytes(frames, ratio, per_frame):
+    """省空间模式的临时帧估算：输入帧 + 少量输出重排/编码缓冲。
+
+    返回 (临时字节估算, 估算缓冲帧数)。缓冲按输出帧数的 5% 且至少 30 帧计算；
+    如果 CPU 编码明显慢于 RIFE，实际缓冲可能继续增长，因此这只是提示值。
+    """
+    frames = max(1, int(frames))
+    total_out = max(2, int(round(frames * float(ratio))))
+    buffer_frames = min(total_out, max(30, int(total_out * 0.05 + 0.999)))
+    return (frames + buffer_frames) * int(per_frame), buffer_frames
+
+
+class StreamingEncoder:
+    """RIFE 边输出边编码的 FFmpeg 控制对象。
+
+    FFmpeg 以 image2pipe 从 stdin 连续读取 RIFE 写出的图片，编码到 .part。
+    图片按帧号顺序写入；写入成功后删除该图片。进程登记到主程序，因此
+    「暂停/继续/停止/退出」会同时作用于 RIFE 和这里这个编码进程。
+    """
+
+    def __init__(self, app, cmd, frame_path, total_frames, progress_cb=None):
+        self.app = app
+        self.cmd = cmd
+        self.frame_path = frame_path
+        self.total_frames = int(total_frames)
+        self.progress_cb = progress_cb
+        self.proc = None
+        self._queue = queue.Queue()
+        self._tail = []
+        self._tail_lock = threading.Lock()
+        self._error = None
+        self._abort_event = threading.Event()
+        self._closing = threading.Event()
+        self._feeder_done = threading.Event()
+        self._reader_done = threading.Event()
+        self._monitor_done = threading.Event()
+        self._reader_thread = None
+        self._feeder_thread = None
+        self._monitor_thread = None
+        self._wrote = 0
+        self._deleted = 0
+        self._registered = False
+
+    def start(self):
+        self.app._wait_if_paused()
+        try:
+            self.proc = subprocess.Popen(
+                self.cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                bufsize=1024 * 1024,
+                startupinfo=self.app._get_startupinfo())
+        except OSError as e:
+            raise RuntimeError("无法启动 %s: %s" % (os.path.basename(self.cmd[0]), e))
+        self.app._register_process(self.proc)
+        self._registered = True
+        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._feeder_thread = threading.Thread(target=self._feeder_loop, daemon=True)
+        self._monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self._reader_thread.start()
+        self._feeder_thread.start()
+        self._monitor_thread.start()
+
+    def submit(self, index):
+        self._queue.put(int(index))
+
+    def finish(self):
+        self._queue.put(None)
+
+    def _append_tail(self, line):
+        with self._tail_lock:
+            self._tail.append(line)
+            if len(self._tail) > 12:
+                self._tail = self._tail[-12:]
+
+    def _tail_text(self):
+        with self._tail_lock:
+            return "\n".join(self._tail[-6:])
+
+    def _fail(self, message):
+        if self._abort_event.is_set():
+            return
+        if self._error is None:
+            self._error = message
+        self.app._set_fatal_error(message)
+        self._abort_event.set()
+        if self.proc is not None:
+            self.app._terminate(self.proc)
+
+    def _reader_loop(self):
+        try:
+            for raw in self.proc.stderr:
+                line = raw.decode("utf-8", "replace").strip()
+                if line:
+                    self._append_tail(line)
+        except Exception:
+            pass
+        finally:
+            self._reader_done.set()
+
+    def _feeder_loop(self):
+        try:
+            while not self._abort_event.is_set() and self.app.is_running:
+                try:
+                    item = self._queue.get(timeout=0.2)
+                except queue.Empty:
+                    if self.proc.poll() is not None:
+                        if not self._closing.is_set():
+                            raise RuntimeError("FFmpeg 编码器提前退出")
+                        break
+                    continue
+                if item is None:
+                    self._closing.set()
+                    break
+                path = self.frame_path(item)
+                with open(path, "rb") as frame_file:
+                    while True:
+                        chunk = frame_file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        self.proc.stdin.write(chunk)
+                self.proc.stdin.flush()
+                self._wrote += 1
+                try:
+                    os.remove(path)
+                    self._deleted += 1
+                except OSError:
+                    pass
+                if self.progress_cb:
+                    try:
+                        self.progress_cb(self._wrote, self.total_frames)
+                    except Exception:
+                        pass
+        except Exception as e:
+            if self.app.is_running and not self._abort_event.is_set():
+                tail = self._tail_text()
+                self._fail("编码器写入失败: %s%s"
+                           % (e, ("\n" + tail) if tail else ""))
+        finally:
+            try:
+                if self.proc is not None and self.proc.stdin is not None:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            self._feeder_done.set()
+
+    def _monitor_loop(self):
+        try:
+            while True:
+                rc = self.proc.poll()
+                if rc is not None:
+                    self._reader_done.wait(timeout=1.0)
+                    if (not self._closing.is_set() and not self._abort_event.is_set()
+                            and self.app.is_running):
+                        tail = self._tail_text()
+                        self._fail("FFmpeg 编码器提前退出 (code=%s)%s"
+                                   % (rc, ("\n" + tail) if tail else ""))
+                    break
+                if not self.app.is_running:
+                    self._abort_event.set()
+                    self.app._terminate(self.proc)
+                    break
+                if self._abort_event.is_set():
+                    self.app._terminate(self.proc)
+                    break
+                time.sleep(0.2)
+        finally:
+            self._monitor_done.set()
+
+    def wait(self):
+        """RIFE 已结束且所有帧都已 submit 后调用；等待 FFmpeg 编码完成"""
+        self._feeder_done.wait()
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.app._terminate(self.proc)
+        self._reader_done.wait(timeout=5)
+        self._monitor_done.wait(timeout=5)
+        if self.proc is not None:
+            self.app._unregister_process(self.proc)
+        if self._error:
+            raise RuntimeError(self._error)
+        if not self.app.is_running:
+            raise SystemExit
+        if self.proc.returncode != 0:
+            tail = self._tail_text()
+            raise RuntimeError("FFmpeg 编码器异常退出 (code=%s)%s"
+                               % (self.proc.returncode,
+                                  ("\n" + tail) if tail else ""))
+        if self._wrote != self.total_frames:
+            raise RuntimeError("省空间模式只送入了 %d/%d 帧，输出不完整"
+                               % (self._wrote, self.total_frames))
+        return self._wrote, self._deleted
+
+    def abort(self):
+        """停止或异常收尾：结束编码器，释放线程与进程登记"""
+        self._abort_event.set()
+        if self.proc is not None and self.proc.poll() is None:
+            self.app._terminate(self.proc)
+        for thread in (self._feeder_thread, self._reader_thread, self._monitor_thread):
+            if thread is not None and thread is not threading.current_thread():
+                try:
+                    thread.join(timeout=3)
+                except Exception:
+                    pass
+        if self.proc is not None:
+            self.app._unregister_process(self.proc)
+
+
 class InterpolatorApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -283,11 +570,17 @@ class InterpolatorApp(ctk.CTk):
         self.perf_mode = ctk.StringVar(value="原画质（1.0×）")
         self.encoder_mode = ctk.StringVar(value="x264 质量（默认）")
         self.temp_dir = ctk.StringVar(value="")
+        self.stream_mode = ctk.BooleanVar(value=False)
         self.is_running = False
         self.current_process = None
+        self._active_processes = []
         self.temp_dirs = []
         self._settings_win = None
         self._hw_encoder_cache = None
+        # 任务控制：暂停标志、子进程集合、跨线程错误共用一个 Condition
+        self._paused = False
+        self._fatal_error = None
+        self._ctrl_cond = threading.Condition()
 
         self.log_queue = queue.Queue()
         self.ui_queue = queue.Queue()
@@ -360,7 +653,11 @@ class InterpolatorApp(ctk.CTk):
                                       fg_color="#8B0000", state="disabled",
                                       command=self._stop_task)
         self.btn_stop.pack(side="left")
-        self.btn_settings = ctk.CTkButton(frame_btn, text="⚙ 性能", height=40, width=100,
+        self.btn_pause = ctk.CTkButton(frame_btn, text="⏸ 暂停", height=40, width=100,
+                                       fg_color="#9A6700", hover_color="#7D5300",
+                                       state="disabled", command=self._toggle_pause)
+        self.btn_pause.pack(side="left", padx=(10, 0))
+        self.btn_settings = ctk.CTkButton(frame_btn, text="⚙ 设置", height=40, width=100,
                                           fg_color="#555555", hover_color="#444444",
                                           command=self._open_perf_settings)
         self.btn_settings.pack(side="left", padx=(10, 0))
@@ -377,6 +674,8 @@ class InterpolatorApp(ctk.CTk):
         self.log("系统就绪。v%s\n" % APP_VERSION)
         self.log("【⚠️ 警告】AI 插帧会把视频拆成几万张图片帧，极耗 CPU/GPU 和磁盘空间。\n")
         self.log("提示：拆帧/插帧/合成三个阶段都有进度，结束或出错会在这里显示。\n")
+        self.log("v1.7：新增「省空间流水线」——RIFE 输出帧边生成边送入 FFmpeg 编码，消费后即删除。\n")
+        self.log("v1.6：新增「暂停 / 继续」按钮，会挂起当前 FFmpeg / RIFE 进程；停止仍会直接结束任务。\n")
         self.log("v1.5：新增「性能模式」「硬件编码」「临时目录」与阶段耗时日志。\n")
 
     # ================= 线程安全 UI =================
@@ -415,7 +714,8 @@ class InterpolatorApp(ctk.CTk):
     def _apply_progress(self, value):
         try:
             self.progress_bar.set(value)
-            self.lbl_pct.configure(text="%.0f%%" % (value * 100))
+            suffix = "（已暂停）" if self._paused else ""
+            self.lbl_pct.configure(text="%.0f%%%s" % (value * 100, suffix))
         except Exception:
             pass
 
@@ -442,7 +742,7 @@ class InterpolatorApp(ctk.CTk):
 
         win = ctk.CTkToplevel(self)
         self._settings_win = win
-        win.title("性能与编码设置")
+        win.title("性能 / 编码 / 省空间设置")
         win.resizable(False, False)
         try:
             win.iconbitmap(resource_path("favicon.ico"))
@@ -453,6 +753,7 @@ class InterpolatorApp(ctk.CTk):
         perf_var = ctk.StringVar(value=self.perf_mode.get())
         enc_var = ctk.StringVar(value=self.encoder_mode.get())
         temp_var = ctk.StringVar(value=self.temp_dir.get())
+        stream_var = ctk.BooleanVar(value=bool(self.stream_mode.get()))
 
         body = ctk.CTkFrame(win, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=22, pady=(16, 6))
@@ -507,6 +808,18 @@ class InterpolatorApp(ctk.CTk):
             text_color="gray", justify="left", anchor="w", wraplength=575).grid(
                 row=5, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
+        ctk.CTkLabel(body, text="省空间流水线:").grid(row=6, column=0, sticky="w", pady=5)
+        ctk.CTkCheckBox(
+            body, text="边插边编码（仅 RIFE 模式，可省大部分输出帧空间）",
+            variable=stream_var).grid(row=6, column=1, sticky="w", padx=10, pady=5)
+        ctk.CTkLabel(
+            body,
+            text="RIFE 每写出一个输出帧就立即送入 FFmpeg 编码进 .part，消费后删除该帧；"
+                 "输入帧仍需先全部拆完。编码与插帧会并行占用 CPU/GPU；"
+                 "暂停/停止会同时作用于 RIFE 和编码器。",
+            text_color="gray", justify="left", anchor="w", wraplength=575).grid(
+                row=7, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
         def close_dialog():
             try:
                 win.grab_release()
@@ -529,8 +842,10 @@ class InterpolatorApp(ctk.CTk):
             self.perf_mode.set(perf_var.get())
             self.encoder_mode.set(enc_var.get())
             self.temp_dir.set(temp_text)
-            self.log("[*] 性能设置已更新：性能 %s；编码 %s；临时目录 %s"
-                     % (perf_var.get(), enc_var.get(), temp_text or "视频所在目录"))
+            self.stream_mode.set(bool(stream_var.get()))
+            self.log("[*] 设置已更新：性能 %s；编码 %s；临时目录 %s；省空间流水线 %s"
+                     % (perf_var.get(), enc_var.get(), temp_text or "视频所在目录",
+                        "开" if stream_var.get() else "关"))
             close_dialog()
 
         btn_row = ctk.CTkFrame(win, fg_color="transparent")
@@ -544,7 +859,7 @@ class InterpolatorApp(ctk.CTk):
         win.update_idletasks()
         x = self.winfo_rootx() + max(0, (self.winfo_width() - 660) // 2)
         y = max(0, self.winfo_rooty() + 50)
-        win.geometry("660x392+%d+%d" % (x, y))
+        win.geometry("660x450+%d+%d" % (x, y))
         try:
             win.grab_set()
             win.focus_force()
@@ -684,9 +999,17 @@ class InterpolatorApp(ctk.CTk):
 
     # ================= 任务控制 =================
     def _begin_ui(self):
+        with self._ctrl_cond:
+            self._paused = False
+            self._fatal_error = None
+            self._active_processes = []
+            self.current_process = None
+            self._ctrl_cond.notify_all()
         self.is_running = True
         self._ui(lambda: self.btn_start.configure(state="disabled", text="⏳ 处理中..."))
         self._ui(lambda: self.btn_stop.configure(state="normal"))
+        self._ui(lambda: self.btn_pause.configure(state="normal", text="⏸ 暂停",
+                                                  fg_color="#9A6700", hover_color="#7D5300"))
         self._ui(lambda: self.btn_settings.configure(state="disabled"))
         self._set_progress(0.0)
 
@@ -719,6 +1042,7 @@ class InterpolatorApp(ctk.CTk):
         perf_label = self.perf_mode.get()
         perf_scale = PERF_MODES.get(perf_label, 1.0)
         encoder_mode = ENCODER_MODES.get(self.encoder_mode.get(), "x264_quality")
+        stream_merge = bool(self.stream_mode.get())
         custom_text = self.target_fps.get().strip()
         multiplier = 2 if "2倍" in self.multiplier_var.get() else 4
         original_fps = info["fps"]
@@ -768,6 +1092,8 @@ class InterpolatorApp(ctk.CTk):
             self.log("[*] 分辨率: %dx%d，帧率: %s (%.3f fps)，时长: %.1f 秒"
                      % (info["width"], info["height"], info["rate"], info["fps"], info["duration"]))
             self.log("[*] 模式: 仅时间轴拉长/封装（跳过拆帧与 RIFE）")
+            if stream_merge:
+                self.log("[*] 提示: 省空间流水线只作用于 RIFE 模式，本次已忽略。")
             self.log("[*] 时间轴拉长: %s 倍%s；目标帧率: %s"
                      % (fmt_num(slow_factor),
                         "（0.5x 慢放）" if slow_factor > 1 else "（不拉长）",
@@ -823,6 +1149,11 @@ class InterpolatorApp(ctk.CTk):
                                                    scale=perf_scale)
         temp_need = frames * (1 + ratio) * per_png
         out_need = need - temp_need
+        stream_buffer_frames = 0
+        if stream_merge:
+            temp_need, stream_buffer_frames = estimate_stream_temp_bytes(
+                frames, ratio, per_png)
+            need = temp_need + out_need
         try:
             free_temp = shutil.disk_usage(temp_base).free
             free_out = shutil.disk_usage(base_dir).free
@@ -835,7 +1166,26 @@ class InterpolatorApp(ctk.CTk):
         else:
             disk_ok = (free_temp >= temp_need) and (free_out >= out_need)
         if not disk_ok:
-            if same_disk:
+            if stream_merge:
+                if same_disk:
+                    msg = ("省空间模式预计临时帧约 %.1f GB，输出约 %.1f GB\n"
+                           "（输入 %d 帧 + 约 %d 帧输出缓冲 × 约 %.1f MB/帧）\n\n"
+                           "当前 %s 盘可用 %.1f GB，空间可能不够。\n"
+                           "如果 CPU 编码明显慢于 RIFE，输出缓冲会更大；确定继续吗？"
+                           % (temp_need / 1024 ** 3, out_need / 1024 ** 3,
+                              frames, stream_buffer_frames, per_png / 1024 ** 2,
+                              base_dir[:2], free_temp / 1024 ** 3))
+                else:
+                    msg = ("省空间模式预计临时帧约 %.1f GB，输出约 %.1f GB\n"
+                           "（输入 %d 帧 + 约 %d 帧输出缓冲 × 约 %.1f MB/帧）\n\n"
+                           "临时目录 %s 所在盘可用 %.1f GB；\n"
+                           "视频目录 %s 所在盘可用 %.1f GB，空间可能不够。\n"
+                           "如果 CPU 编码明显慢于 RIFE，输出缓冲会更大；确定继续吗？"
+                           % (temp_need / 1024 ** 3, out_need / 1024 ** 3,
+                              frames, stream_buffer_frames, per_png / 1024 ** 2,
+                              temp_base, free_temp / 1024 ** 3,
+                              base_dir, free_out / 1024 ** 3))
+            elif same_disk:
                 msg = ("预计中转帧约需 %.1f GB，输出约 %.1f GB\n"
                        "（约 %d 帧 × %.2f 张中间帧 × 约 %.1f MB/帧）\n\n"
                        "当前 %s 盘可用 %.1f GB，空间可能不够。\n继续可能中途写满磁盘，确定继续吗？"
@@ -872,6 +1222,12 @@ class InterpolatorApp(ctk.CTk):
                      % (sw, sh, info["width"], info["height"]))
         self.log("[*] 视频编码: %s" % self.encoder_mode.get())
         self.log("[*] 临时目录: %s" % temp_base)
+        self.log("[*] 省空间流水线: %s"
+                 % ("开启（RIFE 每写出帧就送 FFmpeg 编码进 .part，消费后删除）"
+                    if stream_merge else "关闭（RIFE 写完全部输出帧再合成）"))
+        if stream_merge:
+            self.log("[*] 省空间估算：输入帧仍需先全部拆完；输出缓冲按约 %d 帧估；"
+                     "编码太慢时缓冲会继续增长。" % stream_buffer_frames)
         if slow_factor > 1:
             self.log("[*] 时间轴拉长: %s 倍（0.5x 慢放），音频同步 atempo"
                      % fmt_num(slow_factor))
@@ -886,15 +1242,137 @@ class InterpolatorApp(ctk.CTk):
                         out_need / 1024 ** 3, free_out / 1024 ** 3))
         threading.Thread(target=self._run_pipeline,
                          args=(video, info, ratio, target_fps, new_rate, name_tag,
-                               use_jpeg, slow_factor, perf_scale, temp_base, encoder_mode),
+                               use_jpeg, slow_factor, perf_scale, temp_base, encoder_mode,
+                               stream_merge),
                          daemon=True).start()
 
     def _stop_task(self):
         if not self.is_running:
             return
-        self.is_running = False
+        with self._ctrl_cond:
+            self.is_running = False
+            self._paused = False
+            self._ctrl_cond.notify_all()
         self.log("[*] 正在停止...")
         self._ui(lambda: self.btn_stop.configure(state="disabled", text="停止中..."))
+        self._ui(lambda: self.btn_pause.configure(state="disabled", text="⏸ 暂停",
+                                                  fg_color="#9A6700", hover_color="#7D5300"))
+        self._ui(lambda: self._apply_progress(self.progress_bar.get()))
+
+    def _register_process(self, proc):
+        """登记正在运行的子进程；任务已停止时立即结束它，暂停中则直接挂起"""
+        abort = False
+        suspend_error = None
+        with self._ctrl_cond:
+            if not self.is_running:
+                abort = True
+            else:
+                self._active_processes.append(proc)
+                self.current_process = proc
+                if self._paused:
+                    try:
+                        suspend_process(proc)
+                    except Exception as e:
+                        suspend_error = e
+        if abort:
+            self._terminate(proc)
+            raise SystemExit
+        if suspend_error is not None:
+            self.log("[!] 暂停当前进程失败: %s；将在当前阶段结束后暂停。" % suspend_error)
+
+    def _unregister_process(self, proc):
+        with self._ctrl_cond:
+            try:
+                self._active_processes.remove(proc)
+            except ValueError:
+                pass
+            if self.current_process is proc:
+                self.current_process = (self._active_processes[-1]
+                                        if self._active_processes else None)
+
+    def _set_fatal_error(self, message):
+        """工作线程发现致命错误（如编码器退出）时，通知控制线程尽快收尾"""
+        with self._ctrl_cond:
+            if not self._fatal_error:
+                self._fatal_error = message
+            self._ctrl_cond.notify_all()
+
+    def _apply_pause_ui(self, paused):
+        """在 UI 线程切换暂停按钮外观；进度标签同步显示（已暂停）"""
+        try:
+            if paused:
+                self.btn_pause.configure(text="▶ 继续", fg_color="#2E7D32",
+                                         hover_color="#1B5E20", state="normal")
+            else:
+                self.btn_pause.configure(text="⏸ 暂停", fg_color="#9A6700",
+                                         hover_color="#7D5300", state="normal")
+            self._apply_progress(self.progress_bar.get())
+        except Exception:
+            pass
+
+    def _pause_task(self):
+        if not self.is_running:
+            return
+        errors = []
+        with self._ctrl_cond:
+            if self._paused:
+                return
+            for proc in self._active_processes:
+                if proc is None or proc.poll() is not None:
+                    continue
+                try:
+                    suspend_process(proc)
+                except Exception as e:
+                    errors.append((proc, e))
+            self._paused = True
+            self._ctrl_cond.notify_all()
+        # 进程可能刚好结束；仍置暂停态，让流程在阶段边界等「继续」
+        still_running = [str(e) for proc, e in errors if proc.poll() is None]
+        if still_running:
+            self.log("[!] 挂起部分子进程失败: %s；将在当前阶段结束后暂停。"
+                     % "；".join(still_running))
+        else:
+            self.log("[⏸] 已暂停。点「▶ 继续」恢复处理。")
+        self._ui(lambda: self._apply_pause_ui(True))
+
+    def _resume_task(self):
+        if not self.is_running:
+            return
+        errors = []
+        with self._ctrl_cond:
+            if not self._paused:
+                return
+            for proc in self._active_processes:
+                if proc is None or proc.poll() is not None:
+                    continue
+                try:
+                    resume_process(proc)
+                except Exception as e:
+                    if proc.poll() is None:
+                        errors.append(str(e))
+            self._paused = False
+            self._ctrl_cond.notify_all()
+        if errors:
+            self.log("[!] 部分子进程恢复失败: %s" % "；".join(errors))
+        self.log("[▶] 已继续处理。")
+        self._ui(lambda: self._apply_pause_ui(False))
+
+    def _toggle_pause(self):
+        if self._paused:
+            self._resume_task()
+        else:
+            self._pause_task()
+
+    def _wait_if_paused(self):
+        """工作线程在启动/结束子进程时停在这里；停止或致命错误会打断等待"""
+        with self._ctrl_cond:
+            while self._paused and self.is_running and not self._fatal_error:
+                self._ctrl_cond.wait(timeout=0.2)
+            fatal = self._fatal_error
+        if not self.is_running:
+            raise SystemExit
+        if fatal:
+            raise RuntimeError(fatal)
 
     def _get_startupinfo(self):
         if sys.platform == "win32":
@@ -914,6 +1392,31 @@ class InterpolatorApp(ctk.CTk):
                     proc.kill()
         except Exception:
             pass
+
+    def _build_merge_cmd(self, ffmpeg, video_input_args, video_path, info, enc,
+                         slow_factor, new_rate, vf, out_ext, part_video,
+                         use_progress=True):
+        """合成命令：普通模式读图片序列；省空间模式读 image2pipe stdin"""
+        cmd = [ffmpeg, "-y", "-hide_banner", "-nostats"]
+        if use_progress:
+            cmd += ["-progress", "pipe:1"]
+        cmd += video_input_args
+        cmd += ["-i", video_path,
+                "-map", "0:v", "-map", "1:a?", "-map", "1:s?", "-vf", vf]
+        cmd += enc["args"]
+        cmd += color_tail_args(use_x264=enc["is_x264"])
+        if slow_factor > 1 and info.get("has_audio"):
+            cmd += ["-af", build_atempo_chain(slow_factor),
+                    "-c:a", "aac", "-b:a", "320k"]
+        else:
+            cmd += ["-c:a", "copy"]
+        if out_ext in (".mp4", ".mov", ".m4v"):
+            # MP4 不能直接装 ASS/SRT 字幕，转 mov_text；并做 faststart
+            cmd += ["-c:s", "mov_text", "-movflags", "+faststart"]
+        else:
+            cmd += ["-c:s", "copy"]
+        cmd += [part_video]
+        return cmd
 
     # ================= 单次 FFmpeg：仅拉长/封装 =================
     def _run_single_pass(self, video_path, info, slow_factor, target_fps, target_rate,
@@ -998,7 +1501,7 @@ class InterpolatorApp(ctk.CTk):
     # ================= RIFE 三阶段流程（可叠加时间轴拉长） =================
     def _run_pipeline(self, video_path, info, ratio, target_fps, new_rate, name_tag,
                       use_jpeg=False, slow_factor=1.0, perf_scale=1.0,
-                      temp_base=None, encoder_mode="x264_quality"):
+                      temp_base=None, encoder_mode="x264_quality", stream_merge=False):
         ext = ".jpg" if use_jpeg else ".png"
         ffmpeg = resource_path(os.path.join("bin", "ffmpeg.exe"))
         rife = resource_path(os.path.join("bin", "rife-ncnn-vulkan.exe"))
@@ -1062,9 +1565,114 @@ class InterpolatorApp(ctk.CTk):
                      % (frames, total_out, format_elapsed(extract_sec)))
 
             # ---- 2. RIFE 插帧 ----
-            self.log("[*] 步骤 2/3: RIFE AI 插帧 (%.2f 倍)..." % ratio)
             cmd_rife = [rife, "-i", temp_in, "-o", temp_out, "-m", model,
                         "-n", str(total_out), "-f", "%08d" + ext, "-v"]
+            if stream_merge:
+                self.log("[*] 步骤 2/3: RIFE 边插帧边编码（省空间模式）...")
+                out_video = unique_path(os.path.join(
+                    base_dir, "【%s】%s" % (name_tag, os.path.basename(video_path))))
+                out_ext = os.path.splitext(out_video)[1].lower()
+                vf = build_merge_filter(
+                    slow_factor, new_rate,
+                    (info["width"], info["height"]) if perf_scale < 1.0 else None)
+                part_video = os.path.splitext(out_video)[0] + ".part" + out_ext
+                self.log("[*] 视频滤镜: %s" % vf)
+                if slow_factor > 1:
+                    self.log("[*] 音频滤镜: %s" % build_atempo_chain(slow_factor))
+
+                def frame_path(index):
+                    return os.path.join(temp_out, "%08d%s" % (index, ext))
+
+                def on_encoded(count, total):
+                    self._set_progress(0.25 + 0.60 * min(1.0, count / float(total)))
+
+                video_codec = "png" if ext == ".png" else "mjpeg"
+                video_input_args = [
+                    "-f", "image2pipe", "-framerate", new_rate,
+                    "-vcodec", video_codec, "-i", "-"]
+                cmd_merge = self._build_merge_cmd(
+                    ffmpeg, video_input_args, video_path, info, enc, slow_factor,
+                    new_rate, vf, out_ext, part_video, use_progress=False)
+                writer = None
+                try:
+                    pipeline_start = time.perf_counter()
+                    writer = StreamingEncoder(self, cmd_merge, frame_path, total_out,
+                                              progress_cb=on_encoded)
+                    writer.start()
+                    order = FrameOrderBuffer(total_out)
+
+                    def submit_ready(indices):
+                        for item in indices:
+                            writer.submit(item)
+
+                    def on_rife_stream(line):
+                        idx = parse_rife_done_index(line)
+                        if idx is not None:
+                            submit_ready(order.add(idx))
+                        elif re.search(r"error|invalid|failed", line, re.I):
+                            self.log("[!] RIFE: " + line.strip()[:160])
+
+                    t_rife = time.perf_counter()
+                    self._run_subprocess(cmd_rife, on_rife_stream)
+                    rife_sec = time.perf_counter() - t_rife
+
+                    # 若 -v 日志漏行，等 RIFE 结束后用还未消费的磁盘帧补齐序号
+                    if not order.complete:
+                        for idx in range(1, total_out + 1):
+                            if (idx not in order.received
+                                    and os.path.isfile(frame_path(idx))):
+                                submit_ready(order.add(idx))
+                    if not order.complete:
+                        raise RuntimeError(
+                            "省空间模式需要完整帧序列：RIFE 只输出了 %d/%d 帧；"
+                            "请关闭省空间流水线重试"
+                            % (len(order.received), total_out))
+                    writer.finish()
+                    self.log("[*] RIFE 输出完成：接收 %d 帧（耗时 %s）"
+                             % (total_out, format_elapsed(rife_sec)))
+
+                    if temp_in and os.path.isdir(temp_in):
+                        try:
+                            shutil.rmtree(temp_in)
+                        except OSError:
+                            pass
+                        else:
+                            self.temp_dirs = [d for d in self.temp_dirs if d != temp_in]
+                    self.log("[*] 已释放拆帧临时目录（编码继续消费 RIFE 输出帧）。")
+                    self.log("[*] 步骤 3/3: 等待 FFmpeg 编码收尾"
+                             "（已消费的输出帧已删除）...")
+
+                    t_wait = time.perf_counter()
+                    written, deleted = writer.wait()
+                    merge_sec = time.perf_counter() - t_wait
+                    self._set_progress(1.0)
+                    if not os.path.exists(part_video) or os.path.getsize(part_video) <= 0:
+                        raise RuntimeError("编码结束但没有找到输出文件")
+                    os.replace(part_video, out_video)
+                    total_sec = time.perf_counter() - t_start
+                    stream_sec = time.perf_counter() - pipeline_start
+                    self.log("🎉 大功告成！视频保存在:\n%s" % out_video)
+                    self.log("[耗时] 拆帧 %s｜边插边编码 %s"
+                             "（RIFE %s，编码收尾 %s）｜总计 %s"
+                             % (format_elapsed(extract_sec),
+                                format_elapsed(stream_sec),
+                                format_elapsed(rife_sec),
+                                format_elapsed(merge_sec),
+                                format_elapsed(total_sec)))
+                    self.log("[*] 省空间流水线：已送入 %d 帧，"
+                             "边编码边删除 %d 张输出帧。"
+                             % (written, deleted))
+                finally:
+                    if writer is not None:
+                        writer.abort()
+                    if os.path.exists(part_video):
+                        try:
+                            os.remove(part_video)
+                        except OSError:
+                            pass
+                return
+
+            self.log("[*] 步骤 2/3: RIFE AI 插帧 (%.2f 倍)..." % ratio)
             done = [0]
 
             def on_rife(line):
@@ -1165,6 +1773,7 @@ class InterpolatorApp(ctk.CTk):
 
     def _run_subprocess(self, cmd, line_handler=None):
         """跑子进程；每行交给 line_handler；用户点停止后 0.2 秒内终止进程"""
+        self._wait_if_paused()
         startupinfo = self._get_startupinfo()
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1172,7 +1781,7 @@ class InterpolatorApp(ctk.CTk):
                                     startupinfo=startupinfo)
         except OSError as e:
             raise RuntimeError("无法启动 %s: %s" % (os.path.basename(cmd[0]), e))
-        self.current_process = proc
+        self._register_process(proc)
 
         tail = []
         lines_queue = queue.Queue()
@@ -1188,6 +1797,11 @@ class InterpolatorApp(ctk.CTk):
 
         stopped = False
         while True:
+            with self._ctrl_cond:
+                fatal = self._fatal_error
+            if fatal:
+                stopped = True
+                break
             try:
                 line = lines_queue.get(timeout=0.2)
             except queue.Empty:
@@ -1223,10 +1837,16 @@ class InterpolatorApp(ctk.CTk):
             proc.wait(timeout=5)
         except Exception:
             self._terminate(proc)
-        self.current_process = None
+        self._unregister_process(proc)
 
         if not self.is_running:
             raise SystemExit
+        with self._ctrl_cond:
+            fatal = self._fatal_error
+        if fatal:
+            raise RuntimeError(fatal)
+        # 若暂停恰好发生在阶段收尾，先等用户点「继续」，不要把后续阶段/结果处理跑掉
+        self._wait_if_paused()
         if proc.returncode != 0:
             tail_text = "\n".join(tail[-6:])
             raise RuntimeError("底层进程异常退出 (code=%s)%s"
@@ -1242,13 +1862,21 @@ class InterpolatorApp(ctk.CTk):
         self.log("[*] 临时文件已清理。")
 
     def _reset_ui(self):
-        self.is_running = False
+        with self._ctrl_cond:
+            self.is_running = False
+            self._paused = False
+            self._fatal_error = None
+            self._active_processes = []
+            self.current_process = None
+            self._ctrl_cond.notify_all()
         self.log("[*] 任务结束。")
 
         def apply():
             try:
                 self.btn_start.configure(state="normal", text="🚀 开始 AI 插帧")
                 self.btn_stop.configure(state="disabled", text="⏹ 停止")
+                self.btn_pause.configure(state="disabled", text="⏸ 暂停",
+                                         fg_color="#9A6700", hover_color="#7D5300")
                 self.btn_settings.configure(state="normal")
             except Exception:
                 pass
@@ -1267,9 +1895,12 @@ class InterpolatorApp(ctk.CTk):
     def on_closing(self):
         if self.is_running:
             if messagebox.askyesno("警告", "插帧正在进行中，强制退出会导致文件损坏，确定要退出吗？"):
-                self.is_running = False
-                proc = self.current_process
-                if proc is not None:
+                with self._ctrl_cond:
+                    self.is_running = False
+                    self._paused = False
+                    self._ctrl_cond.notify_all()
+                    procs = list(self._active_processes)
+                for proc in procs:
                     self._terminate(proc)
                 self._cleanup_temp()
                 self.destroy()

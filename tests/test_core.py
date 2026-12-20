@@ -1,13 +1,16 @@
 """AI插帧工具 纯逻辑测试
 
-不跑 RIFE、不调用 FFmpeg、不需要 Vulkan 显卡。
+不跑 RIFE、不调用 FFmpeg、不需要 Vulkan 显卡；
+Windows 下会额外用一个 Python 子进程验证「暂停/继续」的进程挂起。
 用法：python tests/test_core.py
 """
 
 import os
 import sys
+import time
 import shutil
 import tempfile
+import threading
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJ)
@@ -169,6 +172,135 @@ try:
         check("盘符大小写不敏感", M.same_volume("C:\\x", "c:\\y"))
 finally:
     shutil.rmtree(some_dir, ignore_errors=True)
+
+print("== 12. 省空间流水线辅助 ==")
+check("解析 PNG done 行", M.parse_rife_done_index(
+    "a.png b.png 0.500000 -> C:/tmp/out/00000001.png done") == 1)
+check("解析 JPG done 行", M.parse_rife_done_index(
+    r"C:\a.png C:\b.png 0.500000 -> C:\tmp\out\00000002.jpg done") == 2)
+check("忽略非 done 行", M.parse_rife_done_index("error: invalid input") is None)
+check("忽略末尾多余字符", M.parse_rife_done_index(
+    "a.png b.png 0.500000 -> 00000003.png done extra") is None)
+
+order = M.FrameOrderBuffer(5)
+check("首帧到达即放行", order.add(1) == [1])
+check("后续帧乱序先扣住", order.add(3) == [])
+check("缺号补齐后按序连放", order.add(2) == [2, 3])
+check("重复帧不会重复放行", order.add(3) == [])
+check("尾帧补齐后完成", order.add(4) == [4] and order.add(5) == [5]
+      and order.complete)
+check("超范围帧号被忽略", M.FrameOrderBuffer(2).add(99) == [])
+
+stream_bytes, buffer_frames = M.estimate_stream_temp_bytes(100, 2.0, 1000)
+check("2x 流式缓冲至少 30 帧", buffer_frames == 30, buffer_frames)
+check("2x 流式估算 = 输入 + 缓冲", stream_bytes == 130 * 1000, stream_bytes)
+stream_bytes_4x, buffer_frames_4x = M.estimate_stream_temp_bytes(100, 4.0, 1000)
+check("4x 流式缓冲仍至少 30 帧", buffer_frames_4x == 30, buffer_frames_4x)
+check("流式估算远小于原方案",
+      stream_bytes_4x < 100 * (1 + 4.0) * 1000, stream_bytes_4x)
+_, big_buffer = M.estimate_stream_temp_bytes(1000, 4.0, 1000)
+check("长视频 5% 缓冲 > 最低 30 帧", big_buffer == 200, big_buffer)
+
+print("== 13. 暂停 / 继续 ==")
+if os.name != "nt":
+    print("  skip: 仅 Windows 验证进程挂起")
+else:
+    class DummyPauseApp:
+        """绕开 Tk，只复用真实的暂停/子进程控制逻辑"""
+
+        def __init__(self):
+            self._paused = False
+            self._ctrl_cond = threading.Condition()
+            self.is_running = True
+            self.current_process = None
+            self._active_processes = []
+            self._fatal_error = None
+
+        def log(self, msg):
+            pass
+
+        def _ui(self, fn):
+            pass
+
+        def _apply_pause_ui(self, paused):
+            pass
+
+        def _apply_progress(self, value):
+            pass
+
+        _pause_task = M.InterpolatorApp._pause_task
+        _resume_task = M.InterpolatorApp._resume_task
+        _toggle_pause = M.InterpolatorApp._toggle_pause
+        _wait_if_paused = M.InterpolatorApp._wait_if_paused
+        _get_startupinfo = M.InterpolatorApp._get_startupinfo
+        _terminate = M.InterpolatorApp._terminate
+        _run_subprocess = M.InterpolatorApp._run_subprocess
+        _register_process = M.InterpolatorApp._register_process
+        _unregister_process = M.InterpolatorApp._unregister_process
+        _set_fatal_error = M.InterpolatorApp._set_fatal_error
+
+    dummy = DummyPauseApp()
+    ticks = [0]
+    ticks_lock = threading.Lock()
+    worker_errors = []
+
+    def on_tick(line):
+        if line.strip() == "tick":
+            with ticks_lock:
+                ticks[0] += 1
+
+    def worker():
+        try:
+            dummy._run_subprocess(
+                [sys.executable, "-c",
+                 "import time\nwhile True:\n    print('tick', flush=True)\n"
+                 "    time.sleep(0.05)\n"],
+                on_tick)
+        except SystemExit:
+            pass
+        except Exception as e:
+            worker_errors.append(e)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        with ticks_lock:
+            if ticks[0] >= 3:
+                break
+        time.sleep(0.05)
+    check("子进程已经开始输出", ticks[0] >= 3, ticks[0])
+
+    dummy._pause_task()
+    time.sleep(0.6)  # 让暂停前已经进入管道的少量输出先排空
+    with ticks_lock:
+        paused_count_1 = ticks[0]
+    time.sleep(0.5)
+    with ticks_lock:
+        paused_count_2 = ticks[0]
+    check("挂起后不再产生新输出", paused_count_1 == paused_count_2,
+          (paused_count_1, paused_count_2))
+
+    dummy._resume_task()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        with ticks_lock:
+            if ticks[0] > paused_count_2:
+                break
+        time.sleep(0.05)
+    with ticks_lock:
+        resumed_count = ticks[0]
+    check("继续后恢复输出", resumed_count > paused_count_2, resumed_count)
+
+    dummy._pause_task()
+    time.sleep(0.2)
+    with dummy._ctrl_cond:
+        dummy.is_running = False
+        dummy._paused = False
+        dummy._ctrl_cond.notify_all()
+    t.join(3)
+    check("暂停中停止可以退出", not t.is_alive())
+    check("子进程线程没有异常", not worker_errors, worker_errors)
 
 print()
 if failures:

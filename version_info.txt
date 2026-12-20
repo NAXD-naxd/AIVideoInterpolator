@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 5, 0, 0),
-    prodvers=(1, 5, 0, 0),
+    filevers=(1, 7, 0, 0),
+    prodvers=(1, 7, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -14,12 +14,12 @@ VSVersionInfo(
       StringTable('080404b0', [
         StringStruct('CompanyName', 'NAXD-naxd'),
         StringStruct('FileDescription', 'AI插帧工具 - FFmpeg 拆帧 / RIFE 插帧 / 时间轴拉长 / 重新合成'),
-        StringStruct('FileVersion', '1.5.0.0'),
+        StringStruct('FileVersion', '1.7.0.0'),
         StringStruct('InternalName', 'AIVideoInterpolator'),
         StringStruct('LegalCopyright', 'MIT License (c) 2026 NAXD-naxd'),
         StringStruct('OriginalFilename', 'AIVideoInterpolator.exe'),
         StringStruct('ProductName', 'AI插帧工具'),
-        StringStruct('ProductVersion', '1.5.0.0')
+        StringStruct('ProductVersion', '1.7.0.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
